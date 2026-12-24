@@ -11,13 +11,21 @@ module; this file uses synthetic data and fake backends.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import networkx as nx
 import pytest
 
+from nuthatch.cli import _compute_community_centroids
 from nuthatch.clustering.backends.embeddings import EmbeddingsBackend
 from nuthatch.clustering.backends.leiden import LeidenBackend
 from nuthatch.clustering.backends.sbm import SBMBackend
+from nuthatch.clustering.persist import (
+    load_community_centroids,
+    load_community_index,
+    persist_communities,
+)
 from nuthatch.clustering.protocol import (
     BackendLocation,
     ClusteringRequest,
@@ -25,6 +33,8 @@ from nuthatch.clustering.protocol import (
     Rigor,
 )
 from nuthatch.clustering.router import ClusteringRouter
+from nuthatch.corpus.layout import init_corpus
+from nuthatch.mcp.server import NuthatchMCPServer
 
 
 def _nx_snapshot() -> bytes:
@@ -104,6 +114,69 @@ class _FakeBackend:
             runtime_seconds=0.0,
             backend_used=self.name,
         )
+
+
+class TestCommunityPersistence:
+    def test_graph_ids_match_bare_vector_and_metadata_ids(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Why: a normal CLI partition must yield searchable centroids and title labels."""
+
+        class Collection:
+            def __init__(self) -> None:
+                self.vectors = {"a": [[1.0, 0.0]], "b": [[0.0, 1.0]]}
+
+            def get(self, *, where, include):
+                assert include == ["embeddings"]
+                return {"embeddings": self.vectors.get(where["doc_id"], [])}
+
+        class Store:
+            def __init__(self, *_args, **_kwargs) -> None:
+                pass
+
+            def _ensure_collection(self):
+                return Collection()
+
+        monkeypatch.setattr("nuthatch.embed.store.ChromaVectorStore", Store)
+        layout = init_corpus(tmp_path / "corpus")
+        partition = {"doc::a": 0, "doc::b": 0}
+        centroids = _compute_community_centroids(layout=layout, partition=partition)
+        graph = nx.Graph()
+        graph.add_nodes_from(partition)
+        persist_communities(
+            layout=layout,
+            response=ClusteringResponse(
+                partition=partition,
+                rigor_used=Rigor.HEURISTIC,
+                runtime_seconds=0.0,
+                backend_used="leiden",
+            ),
+            graph=graph,
+            paper_metadata={
+                "a": {"title": "Population Genetics"},
+                "b": {"title": "Population Ecology"},
+            },
+            centroids=centroids,
+        )
+        index = load_community_index(layout)
+        saved = load_community_centroids(layout)
+        assert index is not None
+        assert index.labels[0] == "population genetics ecology"
+        assert saved is not None
+        matrix, ids = saved
+        assert ids == [0]
+        assert matrix.tolist() == [[0.5, 0.5]]
+
+        class Encoder:
+            def encode(self, _texts):
+                return [[1.0, 1.0]]
+
+        server = NuthatchMCPServer(layout, retriever=SimpleNamespace(embedder=Encoder()))
+        reply = server.call_tool("community_search", {"query": "population"})
+        community = json.loads(reply["content"][0]["text"])[0]
+        assert community["community_id"] == 0
+        assert community["n_members"] == 2
+        assert community["label"] == "population genetics ecology"
 
 
 class TestClusteringRouter:

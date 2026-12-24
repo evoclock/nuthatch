@@ -117,11 +117,12 @@ def _tokenize(text: str) -> set[str]:
 
 def _neighbour_to_chunk(n: Neighbour) -> RetrievedChunk:
     meta = dict(n.metadata)
+    legacy_text = str(meta.pop("document", ""))
     # Distance → similarity (cosine distance ∈ [0, 2]; flip to [-1, 1])
     similarity = 1.0 - float(n.distance)
     return RetrievedChunk(
         chunk_id=n.chunk_id,
-        text=str(meta.pop("document", "")),
+        text=n.text or legacy_text,
         score=round(similarity, 4),
         doc_id=str(meta.get("doc_id", "")),
         metadata=meta,

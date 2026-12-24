@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
-from nuthatch.embed.store import Neighbour
+import pytest
+
+from nuthatch.embed.store import ChromaVectorStore, Neighbour
 from nuthatch.retrieve.vector import VectorRetriever
 
 
@@ -72,11 +75,42 @@ class TestVectorRetrieverSearch:
         assert hits[0].score > hits[1].score
         assert store.last_k == 2
 
+    def test_passage_is_not_duplicated_in_metadata(self) -> None:
+        """Why: an older metadata copy must not leak beside the store's current text."""
+        neighbour = Neighbour(
+            chunk_id="c1",
+            distance=0.1,
+            metadata={"doc_id": "doc", "document": "stale passage"},
+            text="current passage",
+        )
+        hits = VectorRetriever(_FakeStore([neighbour]), embedder=_FakeEmbedder()).search("query")
+        assert hits[0].text == "current passage"
+        assert "document" not in hits[0].metadata
+
     def test_search_passes_where(self) -> None:
         store = _FakeStore([_n("c1", 0.1)])
         rv = VectorRetriever(store, embedder=_FakeEmbedder())
         rv.search("anything", where={"doc_id": "X"})
         assert store.last_where == {"doc_id": "X"}
+
+
+class TestChromaResponse:
+    def test_hits_without_documents_fail_clearly(self, tmp_path: Path) -> None:
+        """Why: returning an empty passage for a matched chunk hides a broken store contract."""
+
+        class MissingDocuments:
+            def query(self, **_kwargs):
+                return {
+                    "ids": [["c1"]],
+                    "distances": [[0.1]],
+                    "metadatas": [[{"doc_id": "doc"}]],
+                    "documents": None,
+                }
+
+        store = ChromaVectorStore(tmp_path)
+        store._collection = MissingDocuments()
+        with pytest.raises(ValueError, match="documents"):
+            store.query(embedding=[1.0])
 
 
 class TestKeywordOverlay:

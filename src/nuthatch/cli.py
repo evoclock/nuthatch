@@ -1345,8 +1345,10 @@ def _compute_community_centroids(
 
     by_community: dict[int, list[list[float]]] = defaultdict(list)
     for doc_id, community_id in partition.items():
+        # Graph partitions use doc::<id>; Chroma stores the bare ingest doc_id.
+        bare_id = doc_id.removeprefix("doc::")
         try:
-            got = coll.get(where={"doc_id": str(doc_id)}, include=["embeddings"])
+            got = coll.get(where={"doc_id": bare_id}, include=["embeddings"])
         except Exception:
             continue
         raw_vecs = got.get("embeddings")
