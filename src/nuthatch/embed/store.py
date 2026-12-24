@@ -36,6 +36,7 @@ class Neighbour:
     chunk_id: str
     distance: float
     metadata: dict[str, Any]
+    text: str = ""
 
 
 @runtime_checkable
@@ -140,13 +141,19 @@ class ChromaVectorStore:
             query_embeddings=[list(embedding)],
             n_results=k,
             where=where,
+            include=["documents", "metadatas", "distances"],
         )
         ids = result.get("ids", [[]])[0]
+        if not ids:
+            return []
         distances = result.get("distances", [[]])[0]
         metadatas = result.get("metadatas", [[]])[0] or [{} for _ in ids]
+        documents = result.get("documents")
+        if not documents or documents[0] is None or len(documents[0]) != len(ids):
+            raise ValueError("Chroma query returned hits without aligned documents")
         return [
-            Neighbour(chunk_id=cid, distance=float(d), metadata=dict(m or {}))
-            for cid, d, m in zip(ids, distances, metadatas, strict=True)
+            Neighbour(chunk_id=cid, distance=float(d), metadata=dict(m or {}), text=text or "")
+            for cid, d, m, text in zip(ids, distances, metadatas, documents[0], strict=True)
         ]
 
     def delete_by_doc(self, doc_id: str) -> int:

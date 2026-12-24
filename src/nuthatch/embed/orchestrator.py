@@ -125,15 +125,10 @@ def embed_corpus(
         per_chunk_meta = _build_per_chunk_meta(doc_id, meta)
         markdown = md_path.read_text(encoding="utf-8")
 
-        if force:
-            # Remove any prior chunks for this doc so old + new chunks
-            # don't coexist after the re-embed.
-            try:
-                store.delete_by_doc(doc_id)
-            except Exception:
-                _LOG.exception("delete_by_doc failed for %s; continuing", doc_id)
-
         try:
+            if force:
+                # A failed delete must not leave obsolete chunks mixed with the refresh.
+                store.delete_by_doc(doc_id)
             result = embed_document(
                 doc_id=doc_id,
                 markdown=markdown,
@@ -147,7 +142,7 @@ def embed_corpus(
             n_embedded += 1
             n_chunks += result.n_chunks
         except Exception as exc:
-            _LOG.exception("embed_document failed for %s", doc_id)
+            _LOG.exception("embedding failed for %s", doc_id)
             failed.append((doc_id, str(exc)))
 
     return CorpusEmbedResult(

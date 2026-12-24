@@ -5,13 +5,16 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 import networkx as nx
 
 from nuthatch.corpus.layout import init_corpus
+from nuthatch.embed.store import ChromaVectorStore
 from nuthatch.mcp.server import NuthatchMCPServer
+from nuthatch.retrieve.vector import VectorRetriever
 
 
 @dataclass
@@ -108,6 +111,59 @@ class TestCorpusSearch:
         result = server.call_tool("corpus_search", {})
         assert result.get("isError") is True
 
+    def test_chroma_passage_reaches_search_response(self, tmp_path: Path) -> None:
+        """Why: Chroma stores chunk text in documents, not in its metadata."""
+
+        class Collection:
+            def query(self, **_kwargs):
+                return {
+                    "ids": [["paper::chunk_0"]],
+                    "distances": [[0.1]],
+                    "metadatas": [[{"doc_id": "paper", "title": "A paper"}]],
+                    "documents": [["evidence from the paper"]],
+                }
+
+        class Encoder:
+            def encode(self, _texts):
+                return [[1.0, 0.0]]
+
+        layout = init_corpus(tmp_path / "c")
+        store = ChromaVectorStore(layout.embeddings_dir)
+        store._collection = Collection()
+        server = NuthatchMCPServer(layout, retriever=VectorRetriever(store, embedder=Encoder()))
+        response = server.call_tool("corpus_search", {"query": "paper"})
+        hit = json.loads(response["content"][0]["text"])[0]
+        assert hit["text"] == "evidence from the paper"
+        assert hit["metadata"]["title"] == "A paper"
+
+    def test_persisted_chroma_passage_reaches_mcp_rpc(self, tmp_path: Path) -> None:
+        """Why: the real storage response shape must reach the agent-facing RPC."""
+
+        class Encoder:
+            def encode(self, _texts):
+                return [[1.0, 0.0]]
+
+        layout = init_corpus(tmp_path / "c")
+        store = ChromaVectorStore(layout.embeddings_dir)
+        store.add(
+            chunk_ids=["paper::chunk_0"],
+            embeddings=[[1.0, 0.0]],
+            texts=["verified passage from disk"],
+            metadatas=[{"doc_id": "paper", "title": "A paper"}],
+        )
+        server = NuthatchMCPServer(layout, retriever=VectorRetriever(store, embedder=Encoder()))
+        response = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "corpus_search", "arguments": {"query": "paper", "k": 1}},
+            }
+        )
+        hit = json.loads(response["result"]["content"][0]["text"])[0]
+        assert hit["text"] == "verified passage from disk"
+        assert hit["doc_id"] == "paper"
+
 
 class TestSubgraphExtract:
     def test_bfs_from_seed(self, tmp_path: Path) -> None:
@@ -120,6 +176,30 @@ class TestSubgraphExtract:
     def test_missing_seeds_errors(self, tmp_path: Path) -> None:
         server = _make_server(tmp_path)
         result = server.call_tool("subgraph_extract", {})
+        assert result.get("isError") is True
+
+    def test_max_nodes_caps_a_high_degree_frontier(self, tmp_path: Path) -> None:
+        """Why: one high-degree seed must not exceed the caller's context budget."""
+        graph = nx.MultiDiGraph()
+        graph.add_edges_from(("seed", f"child{i}") for i in range(20))
+        server = _make_server(tmp_path, graph_loader=lambda: graph)
+
+        result = server.call_tool(
+            "subgraph_extract", {"seed_nodes": ["seed"], "depth": 2, "max_nodes": 2}
+        )
+        payload = json.loads(result["content"][0]["text"])
+        assert len(payload["nodes"]) == 2
+        assert "seed" in payload["nodes"]
+        assert len(payload["edges"]) == 1
+        assert payload["edges"][0][1] in payload["nodes"]
+        assert payload["truncated"] is True
+
+    def test_max_nodes_smaller_than_seeds_errors(self, tmp_path: Path) -> None:
+        """Why: silently dropping an explicitly requested seed would mislead callers."""
+        server = _make_server(tmp_path)
+        result = server.call_tool(
+            "subgraph_extract", {"seed_nodes": ["paper::p1", "author::wright"], "max_nodes": 1}
+        )
         assert result.get("isError") is True
 
 
@@ -138,6 +218,32 @@ class TestCardAndCommunityGet:
         server = _make_server(tmp_path)
         result = server.call_tool("community_get", {"community_id": "0"})
         assert "# Community 0" in result["content"][0]["text"]
+
+    def test_default_readers_do_not_leave_their_directories(self, tmp_path: Path) -> None:
+        """Why: an untrusted ID must not expose raw corpus files as a card or page."""
+        layout = init_corpus(tmp_path / "c")
+        (layout.root / "cards" / "public.md").write_text("public card", encoding="utf-8")
+        (layout.root / "communities").mkdir(exist_ok=True)
+        (layout.root / "communities" / "0.md").write_text("public page", encoding="utf-8")
+        (layout.extracted_dir / "private.md").write_text("private source", encoding="utf-8")
+        server = NuthatchMCPServer(layout)
+
+        assert (
+            server.call_tool("card_get", {"doc_id": "public"})["content"][0]["text"]
+            == "public card"
+        )
+        assert (
+            server.call_tool("community_get", {"community_id": "0"})["content"][0]["text"]
+            == "public page"
+        )
+        for tool, field in (("card_get", "doc_id"), ("community_get", "community_id")):
+            result = server.call_tool(tool, {field: "../.kg/extracted/private"})
+            assert result.get("isError") is True
+            assert "private source" not in result["content"][0]["text"]
+
+        (layout.root / "cards" / "linked.md").symlink_to(layout.extracted_dir / "private.md")
+        result = server.call_tool("card_get", {"doc_id": "linked"})
+        assert result.get("isError") is True
 
 
 class TestTokenEconReportUnconfigured:

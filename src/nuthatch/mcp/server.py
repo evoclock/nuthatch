@@ -349,6 +349,8 @@ class NuthatchMCPServer(MCPServer):
         depth = int(args.get("depth", 1))
         max_nodes = args.get("max_nodes")
         cap: int | None = int(max_nodes) if max_nodes is not None else None
+        if cap is not None and (cap < 1 or len(set(seeds)) > cap):
+            return _error("max_nodes must be positive and at least the number of seeds")
         g = self._graph_loader()
         visited: set[str] = set(seeds)
         frontier: set[str] = set(seeds)
@@ -356,19 +358,24 @@ class NuthatchMCPServer(MCPServer):
         truncated = False
         for _ in range(max(depth, 0)):
             next_frontier: set[str] = set()
-            for n in frontier:
+            for n in sorted(frontier):
                 if n not in g:
                     continue
-                for neighbour in g.successors(n) if g.is_directed() else g.neighbors(n):
+                neighbours = g.successors(n) if g.is_directed() else g.neighbors(n)
+                for neighbour in neighbours:
                     if neighbour not in visited:
+                        if cap is not None and len(visited) >= cap:
+                            truncated = True
+                            break
+                        visited.add(neighbour)
                         next_frontier.add(neighbour)
                     edges.append(
                         (n, neighbour, str(g.get_edge_data(n, neighbour, default={}) or {}))
                     )
-            visited.update(next_frontier)
+                if truncated:
+                    break
             frontier = next_frontier
-            if cap is not None and len(visited) >= cap:
-                truncated = True
+            if truncated:
                 break
         payload: dict[str, Any] = {
             "nodes": sorted(visited),
@@ -641,7 +648,7 @@ def _default_card_reader(layout: CorpusLayout) -> Callable[[str], str | None]:
 
     def _read(doc_id: str) -> str | None:
         path = cards_dir / f"{doc_id}.md"
-        if path.is_file():
+        if path.resolve().is_relative_to(cards_dir.resolve()) and path.is_file():
             return path.read_text(encoding="utf-8")
         return None
 
@@ -654,7 +661,7 @@ def _default_community_reader(layout: CorpusLayout) -> Callable[[str], str | Non
     def _read(community_id: str) -> str | None:
         # Try ID-based filename first (internal corpora).
         path = communities_dir / f"{community_id}.md"
-        if path.is_file():
+        if path.resolve().is_relative_to(communities_dir.resolve()) and path.is_file():
             return path.read_text(encoding="utf-8")
         # Fall back to slugified label (published KBs rendered with
         # slug-based filenames, e.g. "genomic-interactions-....md").
@@ -667,7 +674,10 @@ def _default_community_reader(layout: CorpusLayout) -> Callable[[str], str | Non
                 if label:
                     slug = _slugify(label)
                     slug_path = communities_dir / f"{slug}.md"
-                    if slug_path.is_file():
+                    if (
+                        slug_path.resolve().is_relative_to(communities_dir.resolve())
+                        and slug_path.is_file()
+                    ):
                         return slug_path.read_text(encoding="utf-8")
         except (ValueError, TypeError):
             pass

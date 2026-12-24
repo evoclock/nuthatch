@@ -243,8 +243,9 @@ def _labels_from_members(
     for cid, doc_ids in members.items():
         titles: list[str] = []
         for d in doc_ids:
-            if paper_metadata and d in paper_metadata:
-                t = paper_metadata[d].get("title")
+            bare_id = d.removeprefix("doc::")
+            if paper_metadata and bare_id in paper_metadata:
+                t = paper_metadata[bare_id].get("title")
                 if t:
                     titles.append(str(t))
         if not titles:

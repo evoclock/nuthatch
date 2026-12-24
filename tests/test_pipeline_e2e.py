@@ -376,3 +376,26 @@ class TestEmbedDocumentDirectCall:
         assert sample["doc_id"] == "solo"
         assert sample["title"] == "Solo paper"
         assert sample["year"] == 2026
+
+    def test_force_delete_failure_preserves_old_chunks(self, tmp_path: Path) -> None:
+        """Why: a failed delete must not mix obsolete chunks into a forced refresh."""
+
+        class FailingDeleteStore(_InMemoryStore):
+            def delete_by_doc(self, doc_id: str) -> int:
+                raise OSError("vector store unavailable")
+
+        layout = init_corpus(tmp_path / "corpus")
+        (layout.extracted_dir / "paper.md").write_text("new text " * 60, encoding="utf-8")
+        store = FailingDeleteStore()
+        store._rows["paper::chunk_99"] = {
+            "embedding": [1.0],
+            "text": "stale",
+            "metadata": {"doc_id": "paper"},
+        }
+        old_rows = dict(store._rows)
+
+        result = embed_corpus(layout, store=store, embedder=_FakeEmbedder(), force=True)
+        assert result.n_docs_embedded == 0
+        assert result.n_chunks_added == 0
+        assert result.failed == [("paper", "vector store unavailable")]
+        assert store._rows == old_rows
